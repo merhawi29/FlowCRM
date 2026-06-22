@@ -1,0 +1,650 @@
+// FlowCRM — Production Prisma Schema
+// Multi-tenant CRM SaaS with RBAC, soft deletes, and Auth.js compatibility
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+// ENUMS
+// =============================================================================
+
+enum PlatformRole {
+  SUPER_ADMIN
+  SUPPORT
+}
+
+enum OrgRole {
+  OWNER
+  ADMIN
+  MANAGER
+  MEMBER
+  READ_ONLY
+}
+
+enum MembershipStatus {
+  ACTIVE
+  INVITED
+  SUSPENDED
+}
+
+enum LeadStatus {
+  NEW
+  CONTACTED
+  QUALIFIED
+  UNQUALIFIED
+  CONVERTED
+  LOST
+}
+
+enum CustomerLifecycleStage {
+  ONBOARDING
+  ACTIVE
+  AT_RISK
+  CHURNED
+}
+
+enum CompanyStatus {
+  ACTIVE
+  INACTIVE
+  PROSPECT
+  ARCHIVED
+}
+
+enum DealStatus {
+  OPEN
+  WON
+  LOST
+}
+
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  DONE
+  CANCELLED
+}
+
+enum TaskPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+enum ActivityType {
+  CALL
+  EMAIL
+  MEETING
+  NOTE
+  STATUS_CHANGE
+  TASK_COMPLETED
+  DEAL_STAGE_CHANGED
+  LEAD_CONVERTED
+  SYSTEM
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELLED
+  PAUSED
+  INCOMPLETE
+}
+
+enum InvoiceStatus {
+  DRAFT
+  OPEN
+  PAID
+  VOID
+  UNCOLLECTIBLE
+}
+
+enum BillingInterval {
+  MONTHLY
+  YEARLY
+}
+
+// =============================================================================
+// TENANCY & RBAC
+// =============================================================================
+
+/// Root tenant boundary. Every CRM record belongs to exactly one Organization.
+model Organization {
+  id        String    @id @default(cuid())
+  name      String
+  slug      String    @unique
+  logo      String?
+  settings  Json      @default("{}")
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  memberships   Membership[]
+  invitations   Invitation[]
+  companies     Company[]
+  leads         Lead[]
+  customers     Customer[]
+  pipelines     Pipeline[]
+  deals         Deal[]
+  tasks         Task[]
+  activityLogs  ActivityLog[]
+  subscriptions Subscription[]
+  invoices      Invoice[]
+
+  @@index([deletedAt])
+  @@index([slug, deletedAt])
+  @@map("organizations")
+}
+
+/// Links Users to Organizations with a role — the RBAC join table.
+model Membership {
+  id             String           @id @default(cuid())
+  userId         String
+  organizationId String
+  role           OrgRole          @default(MEMBER)
+  status         MembershipStatus @default(ACTIVE)
+  joinedAt       DateTime         @default(now())
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+  deletedAt      DateTime?
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId])
+  @@index([organizationId, role, status])
+  @@index([userId, status])
+  @@index([organizationId, deletedAt])
+  @@map("memberships")
+}
+
+/// Pending team invites before a User accepts and becomes a Membership.
+model Invitation {
+  id             String    @id @default(cuid())
+  email          String
+  organizationId String
+  role           OrgRole   @default(MEMBER)
+  token          String    @unique
+  expiresAt      DateTime
+  invitedById    String
+  acceptedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invitedBy    User         @relation("InvitationsSent", fields: [invitedById], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, email])
+  @@index([token, expiresAt])
+  @@map("invitations")
+}
+
+// =============================================================================
+// AUTH (Auth.js compatible)
+// =============================================================================
+
+/// Application user. Can belong to multiple Organizations via Membership.
+model User {
+  id            String        @id @default(cuid())
+  name          String?
+  email         String        @unique
+  emailVerified DateTime?
+  image         String?
+  passwordHash  String?
+  platformRole  PlatformRole?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  deletedAt     DateTime?
+
+  accounts    Account[]
+  sessions    Session[]
+  memberships Membership[]
+  invitations Invitation[] @relation("InvitationsSent")
+
+  ownedCompanies Company[]     @relation("CompanyOwner")
+  ownedLeads     Lead[]        @relation("LeadOwner")
+  ownedCustomers Customer[]    @relation("CustomerOwner")
+  ownedDeals     Deal[]        @relation("DealOwner")
+  assignedTasks  Task[]        @relation("TaskAssignee")
+  createdTasks   Task[]        @relation("TaskCreator")
+  activityLogs   ActivityLog[] @relation("ActivityActor")
+
+  @@index([email, deletedAt])
+  @@index([platformRole])
+  @@map("users")
+}
+
+/// OAuth provider accounts linked to a User (Google, Microsoft, etc.).
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+  @@map("accounts")
+}
+
+/// Database-backed sessions for Auth.js (revocable, CRM-friendly).
+model Session {
+  id                   String   @id @default(cuid())
+  sessionToken         String   @unique
+  userId               String
+  expires              DateTime
+  activeOrganizationId String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expires])
+  @@map("sessions")
+}
+
+/// Email verification and password-reset tokens.
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+// =============================================================================
+// CRM CORE
+// =============================================================================
+
+/// B2B account / account-level entity in the CRM.
+model Company {
+  id             String        @id @default(cuid())
+  organizationId String
+  name           String
+  domain         String?
+  industry       String?
+  size           String?
+  website        String?
+  phone          String?
+  email          String?
+  address        String?
+  street         String?
+  city           String?
+  state          String?
+  postalCode     String?
+  country        String?
+  description    String?       @db.Text
+  status         CompanyStatus @default(ACTIVE)
+  ownerId        String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  deletedAt      DateTime?
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  owner        User?         @relation("CompanyOwner", fields: [ownerId], references: [id], onDelete: SetNull)
+  leads        Lead[]
+  customers    Customer[]
+  deals        Deal[]
+  tasks        Task[]
+  activityLogs ActivityLog[]
+
+  @@index([organizationId, deletedAt])
+  @@index([organizationId, createdAt(sort: Desc)])
+  @@index([organizationId, name])
+  @@index([organizationId, industry])
+  @@index([organizationId, status])
+  @@index([organizationId, domain])
+  @@index([organizationId, ownerId])
+  @@map("companies")
+}
+
+/// Pre-qualification prospect. Converts to Customer when sales qualifies the opportunity.
+model Lead {
+  id             String     @id @default(cuid())
+  organizationId String
+  firstName      String
+  lastName       String
+  email          String?
+  phone          String?
+  title          String?
+  companyId      String?
+  ownerId        String?
+  status         LeadStatus @default(NEW)
+  source         String?
+  score          Int        @default(0)
+  notes          String?    @db.Text
+  convertedAt    DateTime?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+  deletedAt      DateTime?
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  company      Company?      @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  owner        User?         @relation("LeadOwner", fields: [ownerId], references: [id], onDelete: SetNull)
+  customer     Customer?     @relation("LeadConversion")
+  deals        Deal[]
+  tasks        Task[]
+  activityLogs ActivityLog[]
+
+  @@index([organizationId, deletedAt])
+  @@index([organizationId, status, createdAt(sort: Desc)])
+  @@index([organizationId, email])
+  @@index([organizationId, ownerId])
+  @@index([organizationId, companyId])
+  @@map("leads")
+}
+
+/// Qualified contact or account relationship — post-conversion or direct entry.
+model Customer {
+  id             String                 @id @default(cuid())
+  organizationId String
+  leadId         String?                @unique
+  firstName      String
+  lastName       String
+  email          String?
+  phone          String?
+  title          String?
+  companyId      String?
+  ownerId        String?
+  lifecycleStage CustomerLifecycleStage @default(ONBOARDING)
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+  deletedAt      DateTime?
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  lead         Lead?         @relation("LeadConversion", fields: [leadId], references: [id], onDelete: SetNull)
+  company      Company?      @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  owner        User?         @relation("CustomerOwner", fields: [ownerId], references: [id], onDelete: SetNull)
+  deals        Deal[]
+  tasks        Task[]
+  activityLogs ActivityLog[]
+
+  @@index([organizationId, deletedAt])
+  @@index([organizationId, lifecycleStage, createdAt(sort: Desc)])
+  @@index([organizationId, email])
+  @@index([organizationId, ownerId])
+  @@index([organizationId, companyId])
+  @@map("customers")
+}
+
+/// Sales pipeline container. An org may have multiple pipelines (e.g. Enterprise vs SMB).
+model Pipeline {
+  id             String    @id @default(cuid())
+  organizationId String
+  name           String
+  description    String?
+  isDefault      Boolean   @default(false)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  deletedAt      DateTime?
+
+  organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  stages       PipelineStage[]
+  deals        Deal[]
+
+  @@index([organizationId, deletedAt])
+  @@index([organizationId, isDefault])
+  @@map("pipelines")
+}
+
+/// Ordered stage within a Pipeline (e.g. Qualified → Proposal → Won).
+model PipelineStage {
+  id          String    @id @default(cuid())
+  pipelineId  String
+  name        String
+  order       Int
+  probability Int       @default(0)
+  isWon       Boolean   @default(false)
+  isLost      Boolean   @default(false)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  deletedAt   DateTime?
+
+  pipeline Pipeline @relation(fields: [pipelineId], references: [id], onDelete: Cascade)
+  deals    Deal[]
+
+  @@unique([pipelineId, order])
+  @@unique([pipelineId, name])
+  @@index([pipelineId, deletedAt])
+  @@map("pipeline_stages")
+}
+
+/// Revenue opportunity tracked through a Pipeline stage.
+model Deal {
+  id                String     @id @default(cuid())
+  organizationId    String
+  pipelineId        String
+  stageId           String
+  title             String
+  description       String?    @db.Text
+  value             Decimal    @default(0) @db.Decimal(15, 2)
+  currency          String     @default("USD") @db.Char(3)
+  status            DealStatus @default(OPEN)
+  companyId         String?
+  customerId        String?
+  leadId            String?
+  ownerId           String?
+  expectedCloseDate DateTime?
+  wonAt             DateTime?
+  lostAt            DateTime?
+  lostReason        String?
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+  deletedAt         DateTime?
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  pipeline     Pipeline      @relation(fields: [pipelineId], references: [id], onDelete: Restrict)
+  stage        PipelineStage @relation(fields: [stageId], references: [id], onDelete: Restrict)
+  company      Company?      @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  customer     Customer?     @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  lead         Lead?         @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  owner        User?         @relation("DealOwner", fields: [ownerId], references: [id], onDelete: SetNull)
+  tasks        Task[]
+  activityLogs ActivityLog[]
+
+  @@index([organizationId, deletedAt])
+  @@index([organizationId, status, createdAt(sort: Desc)])
+  @@index([organizationId, stageId])
+  @@index([organizationId, pipelineId])
+  @@index([organizationId, ownerId])
+  @@index([organizationId, expectedCloseDate])
+  @@index([organizationId, companyId])
+  @@index([organizationId, customerId])
+  @@map("deals")
+}
+
+/// Action item assigned to a user, optionally linked to CRM entities.
+model Task {
+  id             String       @id @default(cuid())
+  organizationId String
+  title          String
+  description    String?      @db.Text
+  status         TaskStatus   @default(TODO)
+  priority       TaskPriority @default(MEDIUM)
+  dueAt          DateTime?
+  completedAt    DateTime?
+  assigneeId     String?
+  createdById    String?
+  companyId      String?
+  leadId         String?
+  customerId     String?
+  dealId         String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  deletedAt      DateTime?
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  assignee     User?         @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  createdBy    User?         @relation("TaskCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  company      Company?      @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  lead         Lead?         @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  customer     Customer?     @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  deal         Deal?         @relation(fields: [dealId], references: [id], onDelete: SetNull)
+  activityLogs ActivityLog[]
+
+  @@index([organizationId, deletedAt])
+  @@index([organizationId, status, dueAt])
+  @@index([organizationId, assigneeId, status])
+  @@index([organizationId, priority, dueAt])
+  @@index([organizationId, dealId])
+  @@map("tasks")
+}
+
+/// Immutable-style activity and audit trail for CRM entities and user actions.
+model ActivityLog {
+  id             String       @id @default(cuid())
+  organizationId String
+  type           ActivityType
+  action         String
+  subject        String?
+  description    String?      @db.Text
+  metadata       Json         @default("{}")
+  occurredAt     DateTime     @default(now())
+  actorId        String?
+  companyId      String?
+  leadId         String?
+  customerId     String?
+  dealId         String?
+  taskId         String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  deletedAt      DateTime?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  actor        User?        @relation("ActivityActor", fields: [actorId], references: [id], onDelete: SetNull)
+  company      Company?     @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  lead         Lead?        @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  customer     Customer?    @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  deal         Deal?        @relation(fields: [dealId], references: [id], onDelete: SetNull)
+  task         Task?        @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, deletedAt])
+  @@index([organizationId, occurredAt(sort: Desc)])
+  @@index([organizationId, type, occurredAt(sort: Desc)])
+  @@index([organizationId, actorId])
+  @@index([organizationId, dealId])
+  @@index([organizationId, customerId])
+  @@index([organizationId, leadId])
+  @@index([organizationId, companyId])
+  @@map("activity_logs")
+}
+
+// =============================================================================
+// BILLING & SaaS
+// =============================================================================
+
+/// Platform subscription plan definition (not tenant-scoped).
+model Plan {
+  id              String          @id @default(cuid())
+  name            String
+  slug            String          @unique
+  description     String?
+  interval        BillingInterval @default(MONTHLY)
+  price           Decimal         @db.Decimal(10, 2)
+  currency        String          @default("USD") @db.Char(3)
+  maxSeats        Int             @default(5)
+  maxLeads        Int?
+  maxCustomers    Int?
+  maxDeals        Int?
+  stripePriceId   String?         @unique
+  stripeProductId String?
+  isActive        Boolean         @default(true)
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  subscriptions Subscription[]
+
+  @@index([isActive])
+  @@map("plans")
+}
+
+/// Organization's active or historical subscription to a Plan.
+model Subscription {
+  id                   String             @id @default(cuid())
+  organizationId       String
+  planId               String
+  status               SubscriptionStatus @default(TRIALING)
+  stripeCustomerId     String?
+  stripeSubscriptionId String?            @unique
+  currentPeriodStart   DateTime?
+  currentPeriodEnd     DateTime?
+  cancelAtPeriodEnd    Boolean            @default(false)
+  cancelledAt          DateTime?
+  trialEndsAt          DateTime?
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+  deletedAt            DateTime?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  plan         Plan         @relation(fields: [planId], references: [id], onDelete: Restrict)
+  invoices     Invoice[]
+
+  @@index([organizationId, deletedAt])
+  @@index([organizationId, status])
+  @@index([stripeCustomerId])
+  @@index([currentPeriodEnd])
+  @@map("subscriptions")
+}
+
+/// Billing invoice issued to an Organization.
+model Invoice {
+  id              String        @id @default(cuid())
+  organizationId  String
+  subscriptionId  String?
+  invoiceNumber   String
+  status          InvoiceStatus @default(DRAFT)
+  subtotal        Decimal       @default(0) @db.Decimal(15, 2)
+  tax             Decimal       @default(0) @db.Decimal(15, 2)
+  total           Decimal       @default(0) @db.Decimal(15, 2)
+  currency        String        @default("USD") @db.Char(3)
+  stripeInvoiceId String?       @unique
+  dueDate         DateTime?
+  paidAt          DateTime?
+  notes           String?       @db.Text
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  deletedAt       DateTime?
+
+  organization Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  subscription Subscription?     @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  lineItems    InvoiceLineItem[]
+
+  @@unique([organizationId, invoiceNumber])
+  @@index([organizationId, deletedAt])
+  @@index([organizationId, status, createdAt(sort: Desc)])
+  @@index([organizationId, dueDate])
+  @@index([subscriptionId])
+  @@map("invoices")
+}
+
+/// Individual line items on an Invoice for production-grade billing detail.
+model InvoiceLineItem {
+  id          String   @id @default(cuid())
+  invoiceId   String
+  description String
+  quantity    Int      @default(1)
+  unitPrice   Decimal  @db.Decimal(15, 2)
+  amount      Decimal  @db.Decimal(15, 2)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([invoiceId])
+  @@map("invoice_line_items")
+}
